@@ -2,11 +2,15 @@ package com.dima.dimascan
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -49,6 +53,25 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var stopTask: Runnable? = null
     private val devices = mutableStateListOf<NearbyDevice>()
+    private var classicReceiverRegistered = false
+
+    private val classicReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothDevice.ACTION_FOUND) return
+            @Suppress("DEPRECATION")
+            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+            val address = try { device.address } catch (_: SecurityException) { return }
+            val name = try { device.name?.takeIf { it.isNotBlank() } ?: "Bluetooth-устройство" }
+                catch (_: SecurityException) { "Bluetooth-устройство" }
+            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+            runOnUiThread { upsertDevice(NearbyDevice(address, name, rssi)) }
+        }
+    }
+
+    private fun upsertDevice(item: NearbyDevice) {
+        val index = devices.indexOfFirst { it.key == item.key }
+        if (index >= 0) devices[index] = item else devices.add(item)
+    }
     private var scanning by mutableStateOf(false)
     private var status by mutableStateOf("ГОТОВ К СКАНИРОВАНИЮ")
 
@@ -84,8 +107,7 @@ class MainActivity : ComponentActivity() {
                     val addressKey = result.device.address ?: return
                     val label = result.scanRecord?.deviceName?.takeIf { it.isNotBlank() } ?: "Неизвестное устройство"
                     val item = NearbyDevice(addressKey, label, result.rssi)
-                    val index = devices.indexOfFirst { it.key == addressKey }
-                    if (index >= 0) devices[index] = item else devices.add(item)
+                    runOnUiThread { upsertDevice(item) }
                 }
                 override fun onScanFailed(errorCode: Int) {
                     scanning = false
@@ -93,9 +115,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
             scanCallback = callback
-            scanner?.startScan(callback)
+            val settings = android.bluetooth.le.ScanSettings.Builder()
+                .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setReportDelay(0L)
+                .build()
+            scanner?.startScan(null, settings, callback)
+            try {
+                if (adapter.isDiscovering) adapter.cancelDiscovery()
+                adapter.startDiscovery()
+            } catch (_: SecurityException) {
+                // BLE scanning can still work when classic discovery is unavailable.
+            }
             scanning = true
-            status = "ПОИСК УСТРОЙСТВ..."
+            status = "ПОИСК BLE + BLUETOOTH..."
             stopTask?.let(handler::removeCallbacks)
             val task = Runnable { stopScan() }
             stopTask = task
@@ -110,6 +142,8 @@ class MainActivity : ComponentActivity() {
     private fun stopScan() {
         try {
             scanCallback?.let { scanner?.stopScan(it) }
+            val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+            if (adapter?.isDiscovering == true) adapter.cancelDiscovery()
         } catch (_: SecurityException) {
             // Permission may have been revoked while scanning.
         } catch (_: Exception) {
@@ -123,11 +157,23 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         stopTask?.let(handler::removeCallbacks)
         stopScan()
+        if (classicReceiverRegistered) {
+            try { unregisterReceiver(classicReceiver) } catch (_: IllegalArgumentException) { }
+            classicReceiverRegistered = false
+        }
         super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(classicReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(classicReceiver, filter)
+        }
+        classicReceiverRegistered = true
         setContent {
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
