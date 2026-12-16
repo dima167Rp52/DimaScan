@@ -432,15 +432,21 @@ private fun RadarCanvas(
         drawLine(Green.copy(alpha = 0.35f), Offset(center.x - radius, center.y), Offset(center.x + radius, center.y), 1.dp.toPx())
         drawLine(Green.copy(alpha = 0.35f), Offset(center.x, center.y - radius), Offset(center.x, center.y + radius), 1.dp.toPx())
         if (scanning) {
+            val sweepAngle = ((now / 20L) % 360L).toFloat()
+            val sweepRadians = sweepAngle * (Math.PI / 180.0)
+            val beamEnd = Offset(
+                center.x + kotlin.math.cos(sweepRadians).toFloat() * radius,
+                center.y + kotlin.math.sin(sweepRadians).toFloat() * radius
+            )
             drawArc(
                 color = Green.copy(alpha = 0.12f),
-                startAngle = -90f,
-                sweepAngle = 75f,
+                startAngle = sweepAngle - 38f,
+                sweepAngle = 76f,
                 useCenter = true,
                 topLeft = Offset(center.x - radius, center.y - radius),
                 size = androidx.compose.ui.geometry.Size(radius * 2, radius * 2)
             )
-            drawLine(Green, center, Offset(center.x, center.y - radius), 2.dp.toPx())
+            drawLine(Green, center, beamEnd, 2.dp.toPx())
         }
         devices.take(24).forEachIndexed { index, device ->
             val angle = (index * 137.5f - 90f) * (Math.PI / 180.0)
