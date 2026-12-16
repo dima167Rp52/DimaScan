@@ -5,15 +5,15 @@ plugins {
 }
 
 android {
-    namespace = "com.dima.dim ascan".replace(" ", "")
+    namespace = "com.dima.dimascan"
     compileSdk = 35
 
     defaultConfig {
         applicationId = "com.dima.dimascan"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildFeatures {
