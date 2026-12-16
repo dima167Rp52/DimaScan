@@ -2,6 +2,7 @@ package com.dima.dimascan
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
@@ -37,15 +38,25 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import kotlin.math.max
+import kotlinx.coroutines.delay
 import kotlin.math.min
 
 private val Bg = Color(0xFF050B08)
 private val Panel = Color(0xFF0B1710)
 private val Green = Color(0xFF39FF82)
 private val Muted = Color(0xFF83A991)
+private val Warning = Color(0xFFFFC857)
 
-data class NearbyDevice(val key: String, val name: String, val rssi: Int)
+data class NearbyDevice(
+    val key: String,
+    val name: String,
+    val rssi: Int,
+    val source: String,
+    val deviceType: String,
+    val firstSeen: Long,
+    val lastSeen: Long,
+    val seenCount: Int
+)
 
 class MainActivity : ComponentActivity() {
     private var scanner: BluetoothLeScanner? = null
@@ -60,18 +71,66 @@ class MainActivity : ComponentActivity() {
             if (intent?.action != BluetoothDevice.ACTION_FOUND) return
             @Suppress("DEPRECATION")
             val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-            val address = try { device.address } catch (_: SecurityException) { return }
-            val name = try { device.name?.takeIf { it.isNotBlank() } ?: "Bluetooth-устройство" }
-                catch (_: SecurityException) { "Bluetooth-устройство" }
-            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
-            runOnUiThread { upsertDevice(NearbyDevice(address, name, rssi)) }
+            try {
+                val address = device.address ?: return
+                val name = device.name?.takeIf { it.isNotBlank() } ?: "Bluetooth-устройство"
+                val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+                val type = describeDevice(device)
+                runOnUiThread {
+                    upsertDevice(NearbyDevice(address, name, rssi, "CLASSIC", type, 0L, 0L, 0))
+                }
+            } catch (_: SecurityException) {
+                status = "НЕТ РАЗРЕШЕНИЯ BLUETOOTH"
+            }
         }
     }
 
-    private fun upsertDevice(item: NearbyDevice) {
-        val index = devices.indexOfFirst { it.key == item.key }
-        if (index >= 0) devices[index] = item else devices.add(item)
+    private fun describeDevice(device: BluetoothDevice): String {
+        return try {
+            val connection = when (device.type) {
+                BluetoothDevice.DEVICE_TYPE_LE -> "BLE"
+                BluetoothDevice.DEVICE_TYPE_CLASSIC -> "Классический Bluetooth"
+                BluetoothDevice.DEVICE_TYPE_DUAL -> "BLE + Classic"
+                else -> "Тип неизвестен"
+            }
+            val major = device.bluetoothClass?.majorDeviceClass
+            val kind = when (major) {
+                BluetoothClass.Device.Major.PHONE -> "Телефон"
+                BluetoothClass.Device.Major.COMPUTER -> "Компьютер"
+                BluetoothClass.Device.Major.AUDIO_VIDEO -> "Аудио/видео"
+                BluetoothClass.Device.Major.PERIPHERAL -> "Периферия"
+                BluetoothClass.Device.Major.IMAGING -> "Устройство обработки изображений"
+                else -> null
+            }
+            if (kind == null) connection else "$kind • $connection"
+        } catch (_: SecurityException) {
+            "Bluetooth-устройство"
+        }
     }
+
+    private fun upsertDevice(incoming: NearbyDevice) {
+        val now = System.currentTimeMillis()
+        val index = devices.indexOfFirst { it.key == incoming.key }
+        if (index >= 0) {
+            val old = devices[index]
+            val source = when {
+                old.source == incoming.source -> old.source
+                old.source.contains(incoming.source) -> old.source
+                else -> "BLE + CLASSIC"
+            }
+            devices[index] = old.copy(
+                name = if (incoming.name == "Bluetooth-устройство" || incoming.name == "Неизвестное устройство") old.name else incoming.name,
+                rssi = incoming.rssi,
+                source = source,
+                deviceType = if (incoming.deviceType == "Тип неизвестен") old.deviceType else incoming.deviceType,
+                lastSeen = now,
+                seenCount = old.seenCount + 1
+            )
+        } else {
+            devices.add(incoming.copy(firstSeen = now, lastSeen = now, seenCount = 1))
+        }
+    }
+
     private var scanning by mutableStateOf(false)
     private var status by mutableStateOf("ГОТОВ К СКАНИРОВАНИЮ")
 
@@ -81,7 +140,9 @@ class MainActivity : ComponentActivity() {
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
-        return required.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+        return required.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
     private fun startScan() {
@@ -89,29 +150,32 @@ class MainActivity : ComponentActivity() {
             status = "НУЖНО РАЗРЕШЕНИЕ BLUETOOTH"
             return
         }
-        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = manager.adapter
+        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         if (adapter == null || !adapter.isEnabled) {
             status = "ВКЛЮЧИ BLUETOOTH"
             return
         }
         try {
             scanner = adapter.bluetoothLeScanner
-            if (scanner == null) {
-                status = "BLE-СКАНЕР НЕДОСТУПЕН"
-                return
-            }
-            devices.clear()
             val callback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
-                    val addressKey = result.device.address ?: return
-                    val label = result.scanRecord?.deviceName?.takeIf { it.isNotBlank() } ?: "Неизвестное устройство"
-                    val item = NearbyDevice(addressKey, label, result.rssi)
-                    runOnUiThread { upsertDevice(item) }
+                    try {
+                        val address = result.device.address ?: return
+                        val label = result.scanRecord?.deviceName?.takeIf { it.isNotBlank() }
+                            ?: "Неизвестное устройство"
+                        runOnUiThread {
+                            upsertDevice(
+                                NearbyDevice(address, label, result.rssi, "BLE", "Bluetooth LE", 0L, 0L, 0)
+                            )
+                        }
+                    } catch (_: SecurityException) {
+                        status = "НЕТ РАЗРЕШЕНИЯ BLUETOOTH"
+                    }
                 }
+
                 override fun onScanFailed(errorCode: Int) {
                     scanning = false
-                    status = "ОШИБКА СКАНИРОВАНИЯ: $errorCode"
+                    status = "ОШИБКА BLE-СКАНИРОВАНИЯ: $errorCode"
                 }
             }
             scanCallback = callback
@@ -120,18 +184,15 @@ class MainActivity : ComponentActivity() {
                 .setReportDelay(0L)
                 .build()
             scanner?.startScan(null, settings, callback)
-            try {
-                if (adapter.isDiscovering) adapter.cancelDiscovery()
-                adapter.startDiscovery()
-            } catch (_: SecurityException) {
-                // BLE scanning can still work when classic discovery is unavailable.
-            }
+
+            if (adapter.isDiscovering) adapter.cancelDiscovery()
+            val classicStarted = adapter.startDiscovery()
             scanning = true
-            status = "ПОИСК BLE + BLUETOOTH..."
+            status = if (classicStarted) "ПОИСК BLE + CLASSIC..." else "ПОИСК BLE..."
             stopTask?.let(handler::removeCallbacks)
             val task = Runnable { stopScan() }
             stopTask = task
-            handler.postDelayed(task, 15_000L)
+            handler.postDelayed(task, 20_000L)
         } catch (_: SecurityException) {
             status = "НЕТ РАЗРЕШЕНИЯ BLUETOOTH"
         } catch (_: Exception) {
@@ -145,20 +206,24 @@ class MainActivity : ComponentActivity() {
             val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
             if (adapter?.isDiscovering == true) adapter.cancelDiscovery()
         } catch (_: SecurityException) {
-            // Permission may have been revoked while scanning.
+            // Bluetooth permission may have been revoked.
         } catch (_: Exception) {
-            // Scanner may already be stopped.
+            // The scan may already have stopped.
         }
         scanCallback = null
         scanning = false
-        status = "ПОИСК ЗАВЕРШЁН"
+        status = "ПОИСК ЗАВЕРШЁН • ИСТОРИЯ СОХРАНЕНА"
     }
 
     override fun onDestroy() {
         stopTask?.let(handler::removeCallbacks)
         stopScan()
         if (classicReceiverRegistered) {
-            try { unregisterReceiver(classicReceiver) } catch (_: IllegalArgumentException) { }
+            try {
+                unregisterReceiver(classicReceiver)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered.
+            }
             classicReceiverRegistered = false
         }
         super.onDestroy()
@@ -168,12 +233,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(classicReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(classicReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
             @Suppress("DEPRECATION")
             registerReceiver(classicReceiver, filter)
         }
         classicReceiverRegistered = true
+
         setContent {
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
@@ -196,15 +262,21 @@ class MainActivity : ComponentActivity() {
                     scanning = scanning,
                     status = status,
                     onScan = {
-                        if (scanning) stopScan()
-                        else if (hasScanPermissions()) startScan()
-                        else {
+                        if (scanning) {
+                            stopTask?.let(handler::removeCallbacks)
+                            stopScan()
+                        } else if (hasScanPermissions()) {
+                            startScan()
+                        } else {
                             val permissions = if (Build.VERSION.SDK_INT >= 31) {
                                 arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-                            } else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                            } else {
+                                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                            }
                             permissionLauncher.launch(permissions)
                         }
-                    }
+                    },
+                    onClear = { devices.clear() }
                 )
             }
         }
@@ -216,89 +288,140 @@ private fun RadarScreen(
     devices: List<NearbyDevice>,
     scanning: Boolean,
     status: String,
-    onScan: () -> Unit
+    onScan: () -> Unit,
+    onClear: () -> Unit
 ) {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    val nearbyCount = devices.count { now - it.lastSeen < 20_000L }
+
     Column(
-        modifier = Modifier.fillMaxSize().background(Bg).padding(horizontal = 18.dp, vertical = 16.dp)
+        modifier = Modifier.fillMaxSize().background(Bg).padding(horizontal = 18.dp, vertical = 14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("DIMASCAN", color = Green, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black)
-                Text("WIRELESS DEVICE SCANNER", color = Muted, style = MaterialTheme.typography.labelSmall)
+                Text("LIVE DEVICE MONITOR", color = Muted, style = MaterialTheme.typography.labelSmall)
             }
             Box(Modifier.size(10.dp).background(if (scanning) Green else Muted, CircleShape))
             Spacer(Modifier.width(7.dp))
             Text(if (scanning) "LIVE" else "STANDBY", color = if (scanning) Green else Muted, style = MaterialTheme.typography.labelSmall)
         }
-        Spacer(Modifier.height(14.dp))
+
+        Spacer(Modifier.height(12.dp))
         Box(
-            modifier = Modifier.fillMaxWidth().weight(0.95f).background(Panel, RoundedCornerShape(22.dp)).padding(8.dp),
+            modifier = Modifier.fillMaxWidth().weight(0.85f)
+                .background(Panel, RoundedCornerShape(22.dp)).padding(8.dp),
             contentAlignment = Alignment.Center
         ) {
-            RadarCanvas(devices = devices, scanning = scanning, modifier = Modifier.fillMaxSize())
-            Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            RadarCanvas(devices = devices, scanning = scanning, now = now, modifier = Modifier.fillMaxSize())
+            Column(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 7.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Text(status, color = Green, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                Text("НАЙДЕНО: ${devices.size}", color = Muted, style = MaterialTheme.typography.labelSmall)
+                Text("РЯДОМ: $nearbyCount  •  ВСЕГО В ИСТОРИИ: ${devices.size}", color = Muted, style = MaterialTheme.typography.labelSmall)
             }
         }
-        Spacer(Modifier.height(14.dp))
+
+        Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("ОБНАРУЖЕННЫЕ УСТРОЙСТВА", color = Green, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-            Text("${devices.size}", color = Muted, style = MaterialTheme.typography.labelMedium)
+            Column(Modifier.weight(1f)) {
+                Text("ОБНАРУЖЕННЫЕ УСТРОЙСТВА", color = Green, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                Text("Сигнал • последнее появление • повторы", color = Muted, style = MaterialTheme.typography.labelSmall)
+            }
+            TextButton(onClick = onClear, enabled = devices.isNotEmpty()) {
+                Text("ОЧИСТИТЬ", color = Muted)
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        LazyColumn(modifier = Modifier.weight(0.8f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
             if (devices.isEmpty()) {
                 item {
                     Text(
-                        "Пока ничего не найдено. Нажми «НАЧАТЬ ПОИСК». Видны только устройства, передающие обнаруживаемый BLE-сигнал.",
+                        "Пока нет записей. Нажми «НАЧАТЬ ПОИСК». Устройства должны передавать обнаруживаемый Bluetooth-сигнал.",
                         color = Muted,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp)
                     )
                 }
             }
-            items(devices.sortedByDescending { it.rssi }, key = { it.key }) { device ->
-                DeviceRow(device)
+            items(devices.sortedByDescending { it.lastSeen }, key = { it.key }) { device ->
+                DeviceRow(device, now)
             }
         }
-        Spacer(Modifier.height(10.dp))
+
+        Spacer(Modifier.height(8.dp))
         Button(
             onClick = onScan,
-            modifier = Modifier.fillMaxWidth().height(54.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = if (scanning) Color(0xFF24452F) else Green, contentColor = if (scanning) Green else Bg),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (scanning) Color(0xFF24452F) else Green,
+                contentColor = if (scanning) Green else Bg
+            ),
             shape = RoundedCornerShape(14.dp)
         ) {
             Text(if (scanning) "ОСТАНОВИТЬ ПОИСК" else "НАЧАТЬ ПОИСК", fontWeight = FontWeight.Black)
         }
         Text(
-            "DimaScan показывает Bluetooth LE-сигналы, а не точное положение людей. Точки радара условные.",
+            "Радар условный: он не показывает точное направление или расстояние. История хранится только пока приложение открыто.",
             color = Muted,
             style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.padding(top = 8.dp)
+            modifier = Modifier.padding(top = 7.dp)
         )
     }
 }
 
 @Composable
-private fun DeviceRow(device: NearbyDevice) {
+private fun DeviceRow(device: NearbyDevice, now: Long) {
+    val age = (now - device.lastSeen).coerceAtLeast(0L)
+    val isNearby = age < 20_000L
     val strength = ((device.rssi + 100) * 2).coerceIn(0, 100)
+    val lastSeenText = when {
+        age < 2_000L -> "только что"
+        age < 60_000L -> "${age / 1_000} сек. назад"
+        age < 3_600_000L -> "${age / 60_000} мин. назад"
+        else -> "${age / 3_600_000} ч. назад"
+    }
+
     Row(
-        modifier = Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).padding(12.dp),
+        modifier = Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).padding(11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.size(9.dp).background(Green, CircleShape))
+        Box(Modifier.size(9.dp).background(if (isNearby) Green else Muted, CircleShape))
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(device.name, color = Color(0xFFE2F5E8), fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Text("Bluetooth LE • сигнал ${device.rssi} dBm", color = Muted, style = MaterialTheme.typography.labelSmall)
+            Text(device.deviceType, color = Muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            Text(
+                "${device.source}  •  ${device.rssi} dBm  •  ${lastSeenText}",
+                color = Muted,
+                style = MaterialTheme.typography.labelSmall
+            )
+            Text("Обнаружено раз: ${device.seenCount}", color = Muted, style = MaterialTheme.typography.labelSmall)
         }
-        Text("${strength}%", color = Green, fontWeight = FontWeight.Bold)
+        Column(horizontalAlignment = Alignment.End) {
+            Text("${strength}%", color = Green, fontWeight = FontWeight.Bold)
+            Text(if (isNearby) "РЯДОМ" else "НЕ ВИДНО", color = if (isNearby) Green else Warning, style = MaterialTheme.typography.labelSmall)
+        }
     }
 }
 
 @Composable
-private fun RadarCanvas(devices: List<NearbyDevice>, scanning: Boolean, modifier: Modifier = Modifier) {
+private fun RadarCanvas(
+    devices: List<NearbyDevice>,
+    scanning: Boolean,
+    now: Long,
+    modifier: Modifier = Modifier
+) {
     Canvas(modifier) {
         val diameter = min(size.width, size.height - 24.dp.toPx())
         val radius = diameter / 2f * 0.88f
@@ -319,12 +442,17 @@ private fun RadarCanvas(devices: List<NearbyDevice>, scanning: Boolean, modifier
             )
             drawLine(Green, center, Offset(center.x, center.y - radius), 2.dp.toPx())
         }
-        devices.take(24).forEachIndexed { index, _ ->
+        devices.take(24).forEachIndexed { index, device ->
             val angle = (index * 137.5f - 90f) * (Math.PI / 180.0)
             val distance = radius * (0.25f + (index % 4) * 0.17f)
-            val point = Offset(center.x + kotlin.math.cos(angle).toFloat() * distance, center.y + kotlin.math.sin(angle).toFloat() * distance)
-            drawCircle(Green.copy(alpha = 0.18f), 10.dp.toPx(), point)
-            drawCircle(Green, 4.dp.toPx(), point)
+            val point = Offset(
+                center.x + kotlin.math.cos(angle).toFloat() * distance,
+                center.y + kotlin.math.sin(angle).toFloat() * distance
+            )
+            val visible = now - device.lastSeen < 20_000L
+            val dotColor = if (visible) Green else Muted
+            drawCircle(dotColor.copy(alpha = 0.18f), 10.dp.toPx(), point)
+            drawCircle(dotColor, 4.dp.toPx(), point)
         }
         drawCircle(Green, 4.dp.toPx(), center)
     }
